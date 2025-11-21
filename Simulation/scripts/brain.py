@@ -15,6 +15,46 @@ param = Param()
 class Brain():
     def __init__(self, db=Database, map_number=int):
         self.db = db
+        self.state = "cruise"       # cruise -> stop -> go
+        self.go_start_time = None   # GREEN 직후 가속 램프 타이머
+        self.path_wait_start = None
+
+    def pure_pursuit(self, pose, path, lookahead=1.0, target_speed=2.0):
+        """
+        간단 Pure Pursuit: path는 [[x,y], ...], pose = [x, y, yaw_deg]
+        """
+        if len(path) < 2:
+            return 0.0, target_speed
+
+        pts = np.array(path)
+        px, py, yaw_deg = pose
+        yaw = np.deg2rad(yaw_deg)
+
+        # 최근접점 찾기
+        dists = np.hypot(pts[:, 0] - px, pts[:, 1] - py)
+        nearest_idx = int(np.argmin(dists))
+
+        # 룩어헤드 이상 떨어진 점 찾기
+        target_idx = nearest_idx
+        for i in range(nearest_idx, len(pts)):
+            if np.hypot(pts[i, 0] - px, pts[i, 1] - py) >= lookahead:
+                target_idx = i
+                break
+        target = pts[target_idx]
+
+        dx = target[0] - px
+        dy = target[1] - py
+        heading = np.arctan2(dy, dx)
+        alpha = np.arctan2(np.sin(heading - yaw), np.cos(heading - yaw))  # wrap
+
+        ld = max(np.hypot(dx, dy), 1e-3)
+        L = param.WHEELBASE
+        delta = np.arctan2(2 * L * np.sin(alpha), ld)
+
+        # 조향이 커질수록 속도 낮추기
+        speed_cmd = target_speed * np.exp(-2.0 * abs(delta))
+
+        return delta, speed_cmd
     
     def main(self):
         '''
@@ -58,9 +98,14 @@ class Brain():
         lidar_data = self.db.lidar_data
         pose_data = self.db.pose_data
         global_path = self.db.global_path
-        while len(global_path) == 0:
-            global_path = self.db.global_path
-            print("Waiting for global path...")
+        if len(global_path) == 0:
+            if self.path_wait_start is None:
+                self.path_wait_start = rospy.Time.now().to_sec()
+                rospy.logwarn("Waiting for global path...")
+            elif rospy.Time.now().to_sec() - self.path_wait_start > 2.0:
+                rospy.logwarn("No global path; running without path.")
+        else:
+            self.path_wait_start = None
         respawn = self.db.respawn
         curr_mission = self.db.current_mission
         remaining_time = self.db.traffic_remaining_time
@@ -73,8 +118,46 @@ class Brain():
         angle(rad) : -0.5 ~ +0.5 (시계 방향-  반시계 방향+)
         speed(m/s) : 0 ~ 4       (음수면 후진)     
         """
-        angle = 0
-        speed = 0
+        angle = 0.0
+        speed = 4.0
+
+        #------------------ Traffic light first (정지선 우선 구현) ------------------#
+        # RED이거나 남은 시간이 있으면 정지
+        if traffic_light == "RED" or remaining_time > 0:
+            self.state = "stop"
+            self.go_start_time = None
+            speed = 0.0
+        else:
+            # GREEN 상태
+            if self.state == "stop":
+                # 방금 GREEN으로 바뀐 경우 서서히 가속
+                self.state = "go"
+                self.go_start_time = rospy.Time.now().to_sec()
+            if self.state == "go" and self.go_start_time is not None:
+                elapsed = rospy.Time.now().to_sec() - self.go_start_time
+                speed = min(2.0, 0.5 + 0.5 * elapsed)  # 0.5 -> 2.0 m/s 램프업
+            else:
+                # 기본 순항 속도
+                speed = 2.0
+
+        # respawn 신호가 들어오면 즉시 정지
+        if respawn:
+            speed = 0.0
+
+        #------------------ 글로벌 경로 추종 (Pure Pursuit) ------------------#
+        if speed > 0.0 and len(global_path) >= 2:
+            pp_angle, pp_speed = self.pure_pursuit(
+                pose=pose_data,
+                path=global_path,
+                lookahead=1.0,
+                target_speed=speed
+            )
+            angle = pp_angle
+            speed = min(speed, pp_speed)
+
+        # 출력 제한
+        angle = np.clip(angle, -0.5, 0.5)
+        speed = np.clip(speed, -0.1, 4.0)
 
 
         #=====================================================
@@ -107,7 +190,11 @@ if __name__ == "__main__":
         motor_msg.speed = car_speed
         control_pub.publish(motor_msg)
 
-        # 디버깅용 로그 출력. 필요 없으면 주석 처리 가능
-        logger.log_data()
+        # 라이다/경로가 준비되기 전에는 로거를 건너뛰어 크래시를 방지
+        try:
+            if test_brain.db.lidar_data is not None:
+                logger.log_data()
+        except Exception as e:
+            rospy.logwarn(f"Logger skipped: {e}")
         
         rate.sleep()

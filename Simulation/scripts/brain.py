@@ -19,7 +19,7 @@ class Brain():
         self.go_start_time = None   # GREEN 직후 가속 램프 타이머
         self.path_wait_start = None
 
-    def pure_pursuit(self, pose, path, lookahead=1.0, target_speed=2.0):
+    def pure_pursuit(self, pose, path, lookahead=0.5, target_speed=2.0):
         """
         간단 Pure Pursuit: path는 [[x,y], ...], pose = [x, y, yaw_deg]
         """
@@ -149,7 +149,7 @@ class Brain():
             pp_angle, pp_speed = self.pure_pursuit(
                 pose=pose_data,
                 path=global_path,
-                lookahead=1.0,
+                lookahead=0.5,
                 target_speed=speed
             )
             angle = pp_angle
